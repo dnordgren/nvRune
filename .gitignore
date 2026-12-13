@@ -1,3 +1,4 @@
 /target
+/dist
 *.png
 .DS_Store
