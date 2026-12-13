@@ -108,6 +108,7 @@ A fast, keyboard-first Notational Velocity / nvAlt clone for macOS, built in Rus
 | `↓` / `↑` (in omnibox) | Move selection through matching notes |\n\
 | `Enter` (in omnibox) | Open matched note or create a new note |\n\
 | `⌘N` | Create a new note |\n\
+| `⌘O` | Choose notes folder |\n\
 | `⌘⇧L` | Toggle Vertical Sidebar / Horizontal Top-List layout |\n\
 | `⌘⇧P` | Cycle Edit / Split / Preview modes |\n\
 | `⌘R` | Rename the selected note |\n\

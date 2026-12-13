@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod app;
+mod config;
 mod markdown;
 mod store;
 
@@ -13,17 +14,30 @@ use rune::{App, AppSpec, Chrome};
 use crate::app::{AppState, LayoutMode, ViewMode, on_key_capture, view};
 use crate::store::NoteStore;
 
-fn resolve_notes_dir() -> PathBuf {
+const APP_ICON_ICNS: &[u8] = include_bytes!("../macos/AppIcon.icns");
+
+fn resolve_notes_dir() -> (PathBuf, bool) {
     let args = rune::extra_args();
     if let Some(pos) = args.iter().position(|a| a == "--dir") {
         if let Some(dir) = args.get(pos + 1) {
-            return PathBuf::from(dir);
+            return (PathBuf::from(dir), true);
         }
     }
-    NoteStore::default_dir()
+    if let Ok(dir) = std::env::var("NVRU_NOTES_DIR") {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            return (PathBuf::from(trimmed), true);
+        }
+    }
+    if let Some(saved) = config::load_notes_dir() {
+        return (saved, false);
+    }
+    (NoteStore::default_dir(), true)
 }
 
 fn main() {
+    let _ = rune::set_app_icon(APP_ICON_ICNS);
+
     let chrome = Chrome {
         full_size_content: true,
         traffic_lights: Some((16.0, 24.0)),
@@ -33,7 +47,10 @@ fn main() {
     let mut spec = AppSpec::new(
         "nvRune",
         (1080.0, 680.0),
-        || AppState::new(resolve_notes_dir(), true),
+        || {
+            let (dir, seed) = resolve_notes_dir();
+            AppState::new(dir, seed)
+        },
         view,
     );
     spec.setup = Some(|s: &mut AppState, waker| {
@@ -120,5 +137,36 @@ mod tests {
 
         let _ = Key::Enter;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn folder_picker_switches_notes_directory() {
+        let dir1 = fresh_temp_dir("dir1");
+        let dir2 = fresh_temp_dir("dir2");
+        std::fs::write(dir2.join("Picked Folder Note.md"), "# Hello from dir2\n").unwrap();
+
+        let state = AppState::new(dir1.clone(), true);
+        let env = Env { system_dark: true, scale: 2.0 };
+        let mut rt = Runtime::new(state, view, (1080.0, 680.0), env);
+        rt.frame(0.0);
+
+        let (x, y) = rt.find("open-folder").expect("open-folder button");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+
+        assert_eq!(
+            rt.file_dialog().map(|(kind, _)| kind),
+            Some(rune::FileDialogKind::Folder)
+        );
+        rt.resolve_file_dialog(Some(dir2.clone())).unwrap();
+        rt.frame(1.0 / 60.0);
+
+        assert_eq!(rt.state.store.root, dir2);
+        assert_eq!(rt.state.store.notes.len(), 1);
+        assert_eq!(rt.state.store.notes[0].title, "Picked Folder Note");
+
+        let _ = std::fs::remove_dir_all(&dir1);
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 }

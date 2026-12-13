@@ -5,13 +5,15 @@ use std::sync::{Arc, mpsc};
 
 use notify::RecommendedWatcher;
 use rune::{
-    Cx, El, Icon, Key, KeyEvent, ScrollSpec, TextEdit, TextStyle, Tx, col, el, icon, row, text,
-    text_input,
+    Cx, El, FileDialogOptions, Icon, Key, KeyEvent, ScrollSpec, TextEdit, TextStyle, Tx, col, el,
+    icon, row, text, text_input,
 };
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Divider, IconButton,
     IconButtonVariant, Kit, Markdown, SegmentedControl, TextInput,
 };
+
+use crate::config;
 
 use crate::markdown::{
     decode_note_url, format_relative_time, preprocess_wiki_links_for_preview,
@@ -110,6 +112,7 @@ pub struct AppState {
     pub confirm_delete: bool,
     pub status_message: Option<String>,
     watcher_rx: Option<mpsc::Receiver<()>>,
+    watcher_waker: Option<Arc<dyn Fn() + Send + Sync>>,
     _watcher: Option<RecommendedWatcher>,
 }
 
@@ -137,6 +140,7 @@ impl AppState {
             confirm_delete: false,
             status_message: None,
             watcher_rx: None,
+            watcher_waker: None,
             _watcher: None,
         };
         state.refresh_search(true);
@@ -146,8 +150,55 @@ impl AppState {
     /// Attach the macOS FSEvents watcher once Rune provides the UI waker.
     pub fn attach_watcher(&mut self, waker: Arc<dyn Fn() + Send + Sync>) {
         let (tx, rx) = mpsc::channel();
-        self._watcher = start_watcher(&self.store.root, tx, waker);
+        self._watcher = start_watcher(&self.store.root, tx, Arc::clone(&waker));
         self.watcher_rx = Some(rx);
+        self.watcher_waker = Some(waker);
+    }
+
+    /// Switch the active notes directory live, restart the FSEvents watcher, and optionally
+    /// persist the chosen path to `config.json`.
+    pub fn switch_folder(&mut self, dir: PathBuf, persist: bool) {
+        if persist {
+            config::save_notes_dir(&dir);
+        }
+        let folder_label = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Notes")
+            .to_owned();
+        self.store = NoteStore::open_existing(dir);
+        self.omnibox = TextEdit::new("");
+        self.active_tag = None;
+        self.selected_id = None;
+        self.renaming = false;
+        self.confirm_delete = false;
+        self.refresh_search(true);
+        self.sync_editor_to_selection();
+        if let Some(waker) = self.watcher_waker.clone() {
+            let (tx, rx) = mpsc::channel();
+            self._watcher = start_watcher(&self.store.root, tx, waker);
+            self.watcher_rx = Some(rx);
+        }
+        self.status_message = Some(format!("Opened folder \"{folder_label}\""));
+    }
+
+    /// Open the native macOS folder picker (`NSOpenPanel`) to choose a notes directory.
+    pub fn open_folder_picker(&mut self, tx: &mut Tx) {
+        let options = FileDialogOptions {
+            title: "Choose Notes Folder".into(),
+            directory: Some(self.store.root.clone()),
+            ..FileDialogOptions::default()
+        };
+        tx.open_folder(options, |s: &mut AppState, res, tx| match res {
+            Ok(Some(dir)) => {
+                s.switch_folder(dir, true);
+                s.focus_omnibox(tx);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                s.status_message = Some(format!("Folder picker error: {err}"));
+            }
+        });
     }
 
     /// Drain pending filesystem events and reload externally modified notes.
@@ -423,6 +474,11 @@ pub fn on_key_capture(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     // ⌘L or ⌘K -> jump to Search/Create omnibox & select all (classic NV/nvAlt)
     if (ev.is_command('l') || ev.is_command('k')) && !ev.mods.shift && !ev.mods.alt {
         s.focus_omnibox(tx);
+        return true;
+    }
+    // ⌘O -> open native macOS folder picker
+    if ev.is_command('o') && !ev.mods.shift && !ev.mods.alt {
+        s.open_folder_picker(tx);
         return true;
     }
     // ⌘N -> clear omnibox & focus it to type a new note title
@@ -712,9 +768,14 @@ fn build_tag_bar(s: &AppState, k: &Kit) -> El {
         );
     }
 
-    let folder_pill = text(format!("Folder: {folder_name}"))
-        .font(k.ty.small)
-        .color(c.text_faint);
+    let folder_btn = Button::new(format!("Folder: {folder_name}"))
+        .control_size(ControlSize::Small)
+        .variant(ButtonVariant::Ghost)
+        .help("Choose notes folder (⌘O)")
+        .shortcut("⌘O")
+        .on_press_tx(|s: &mut AppState, tx: &mut Tx| s.open_folder_picker(tx))
+        .build(k)
+        .key("open-folder");
 
     row()
         .key("tag-bar")
@@ -725,7 +786,7 @@ fn build_tag_bar(s: &AppState, k: &Kit) -> El {
         .center_y()
         .fill(c.bg_base)
         .child(pills)
-        .child(folder_pill)
+        .child(folder_btn)
 }
 
 fn build_note_list(s: &AppState, k: &Kit) -> El {
