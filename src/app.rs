@@ -719,7 +719,7 @@ fn build_tag_bar(s: &AppState, k: &Kit) -> El {
         .and_then(|n| n.to_str())
         .unwrap_or("Notes");
 
-    let mut pills = row().key("tag-pills").gap(6.0).center_y().grow(1.0).min_w(0.0);
+    let mut pills = row().key("tag-pills").gap(6.0).center_y().h_full();
 
     let all_selected = s.active_tag.is_none();
     pills = pills.child(
@@ -777,6 +777,15 @@ fn build_tag_bar(s: &AppState, k: &Kit) -> El {
         .build(k)
         .key("open-folder");
 
+    let pills_scroll = col()
+        .key("tag-pills-scroll")
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .scroll_x()
+        .scroll_edge_fade(16.0)
+        .child(pills);
+
     row()
         .key("tag-bar")
         .w_full()
@@ -785,7 +794,7 @@ fn build_tag_bar(s: &AppState, k: &Kit) -> El {
         .gap(12.0)
         .center_y()
         .fill(c.bg_base)
-        .child(pills)
+        .child(pills_scroll)
         .child(folder_btn)
 }
 

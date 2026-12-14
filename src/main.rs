@@ -169,4 +169,85 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir1);
         let _ = std::fs::remove_dir_all(&dir2);
     }
+
+    #[test]
+    fn tag_bar_clips_and_scrolls_without_overlapping_folder_button() {
+        let dir = fresh_temp_dir("many-tags");
+        let tags = [
+            "covid19",
+            "in-the-news",
+            "ychs-eng-hiring-managers",
+            "fan-leaders",
+            "proj-fan-front-row",
+            "team-fan-strategy",
+            "delegate",
+            "fan-product-leaders",
+            "quarterly-planning",
+            "architecture-review",
+        ];
+        let body = tags.iter().map(|t| format!("#{t}")).collect::<Vec<_>>().join(" ");
+        std::fs::write(dir.join("Tags Note.md"), format!("# Tags Note\n\n{body}\n")).unwrap();
+
+        let state = AppState::new(dir.clone(), true);
+        let env = Env { system_dark: true, scale: 2.0 };
+        let mut rt = Runtime::new(state, view, (900.0, 680.0), env);
+        rt.frame(0.0);
+
+        let rect_of = |rt: &Runtime<AppState>, key: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing element {key}"))
+                .rect
+        };
+
+        let scroll_rect = rect_of(&rt, "tag-pills-scroll");
+        let pills_rect = rect_of(&rt, "tag-pills");
+        let folder_rect = rect_of(&rt, "open-folder");
+        let all_pill_rect = rect_of(&rt, "tag-all");
+
+        // The scroll viewport ends strictly before the folder button (separated by the 12pt gap).
+        assert!(
+            scroll_rect[0] + scroll_rect[2] <= folder_rect[0] - 11.5,
+            "tag-pills-scroll ({scroll_rect:?}) overlapped or crowded open-folder ({folder_rect:?})"
+        );
+        // The pills strip actually overflows the viewport width and is horizontally scrollable.
+        assert!(
+            pills_rect[2] > scroll_rect[2],
+            "expected tag-pills ({pills_rect:?}) to be wider than tag-pills-scroll ({scroll_rect:?})"
+        );
+        // Pills remain vertically centered inside the 34pt tag bar.
+        let scroll_center_y = scroll_rect[1] + scroll_rect[3] * 0.5;
+        let pill_center_y = all_pill_rect[1] + all_pill_rect[3] * 0.5;
+        assert!(
+            (scroll_center_y - pill_center_y).abs() < 1.5,
+            "tag-all ({all_pill_rect:?}) not vertically centered in tag-pills-scroll ({scroll_rect:?})"
+        );
+
+        // Clicking open-folder triggers the folder picker rather than an overflowing tag pill.
+        let (fx, fy) = rt.find("open-folder").expect("open-folder button");
+        rt.pointer_down(fx, fy);
+        rt.pointer_up(fx, fy);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.file_dialog().map(|(kind, _)| kind),
+            Some(rune::FileDialogKind::Folder)
+        );
+        rt.resolve_file_dialog(None).unwrap();
+        rt.frame(1.0 / 60.0);
+
+        // Horizontal scrolling moves the tag pills inside the clipped viewport.
+        let initial_x = rect_of(&rt, "tag-all")[0];
+        rt.update(|_, tx| tx.scroll_to_x("tag-pills-scroll", 120.0));
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        let scrolled_x = rect_of(&rt, "tag-all")[0];
+        assert!(
+            scrolled_x < initial_x - 20.0,
+            "expected tag-all to scroll left: {initial_x} -> {scrolled_x}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
