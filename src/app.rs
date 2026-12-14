@@ -855,16 +855,24 @@ fn build_note_list(s: &AppState, k: &Kit) -> El {
                     )
                     .child(meta);
 
-                if !note.tags.is_empty() {
-                    let mut tag_row = row().w_full().gap(4.0).center_y();
+                if note.rel_dir.is_some() || !note.tags.is_empty() {
+                    let mut meta_row = row().w_full().gap(6.0).center_y();
+                    if let Some(dir) = &note.rel_dir {
+                        meta_row = meta_row.child(
+                            text(format!("{dir}/"))
+                                .font(k.ty.small)
+                                .color(c.text_faint)
+                                .truncate(),
+                        );
+                    }
                     for t in note.tags.iter().take(3) {
-                        tag_row = tag_row.child(
+                        meta_row = meta_row.child(
                             text(format!("#{t}"))
                                 .font(k.ty.small)
                                 .color(c.text_accent.alpha(0.85)),
                         );
                     }
-                    card = card.child(tag_row);
+                    card = card.child(meta_row);
                 }
                 card
             }
@@ -877,6 +885,10 @@ fn build_note_list(s: &AppState, k: &Kit) -> El {
                             .color(c.text_accent.alpha(0.85)),
                     );
                 }
+                let display_title = match &note.rel_dir {
+                    Some(dir) => format!("{dir}/{}", note.title),
+                    None => note.title.clone(),
+                };
                 row()
                     .key(format!("note-row-{}", note.id))
                     .role("option")
@@ -891,10 +903,10 @@ fn build_note_list(s: &AppState, k: &Kit) -> El {
                     .hover(if selected { c.text_accent.alpha(0.20) } else { c.hover })
                     .on_press(move |s: &mut AppState| s.select_note_by_store_index(store_idx))
                     .child(
-                        text(note.title.clone())
+                        text(display_title)
                             .font(k.ty.ui_medium)
                             .color(c.text_base)
-                            .w(210.0)
+                            .w(230.0)
                             .truncate(),
                     )
                     .child(
@@ -942,7 +954,13 @@ fn build_content_pane(s: &AppState, k: &Kit) -> El {
     };
 
     let note = &s.store.notes[idx];
-    let header = build_note_header(s, note.title.as_str(), note.word_count(), k);
+    let header = build_note_header(
+        s,
+        note.title.as_str(),
+        note.rel_dir.as_deref(),
+        note.word_count(),
+        k,
+    );
 
     let editor_el = build_editor_pane(s, k);
     let preview_el = build_preview_pane(&s.editor.text, k);
@@ -977,7 +995,13 @@ fn build_content_pane(s: &AppState, k: &Kit) -> El {
     pane
 }
 
-fn build_note_header(s: &AppState, title: &str, words: usize, k: &Kit) -> El {
+fn build_note_header(
+    s: &AppState,
+    title: &str,
+    rel_dir: Option<&str>,
+    words: usize,
+    k: &Kit,
+) -> El {
     let c = &k.c;
 
     let title_area = if s.renaming {
@@ -1000,7 +1024,7 @@ fn build_note_header(s: &AppState, title: &str, words: usize, k: &Kit) -> El {
             .build(k)
             .key("rename-input")
     } else {
-        row()
+        let mut r = row()
             .key("note-title")
             .gap(10.0)
             .center_y()
@@ -1011,12 +1035,15 @@ fn build_note_header(s: &AppState, title: &str, words: usize, k: &Kit) -> El {
                     .font(k.ty.body_medium)
                     .color(c.text_base)
                     .truncate(),
-            )
-            .child(
-                text(format!("{words} words"))
-                    .font(k.ty.small)
-                    .color(c.text_faint),
-            )
+            );
+        if let Some(dir) = rel_dir {
+            r = r.child(Badge::new(dir).variant(BadgeVariant::Neutral).build(k));
+        }
+        r.child(
+            text(format!("{words} words"))
+                .font(k.ty.small)
+                .color(c.text_faint),
+        )
     };
 
     let status_text = s.status_message.as_deref().unwrap_or("Auto-save on");

@@ -13,13 +13,16 @@ use rune_kit::search::Fold;
 use crate::markdown::{WikiLink, extract_tags, extract_wiki_links, snippet};
 
 const SUPPORTED_EXTS: &[&str] = &["md", "markdown", "txt"];
+const IGNORED_DIRS: &[&str] = &["node_modules", "target"];
 
 #[derive(Clone, Debug)]
 pub struct Note {
-    /// Stable filename within the notes directory (e.g. `"Welcome to nvRune.md"`).
+    /// Stable relative path within the notes directory (e.g. `"work/2026/Plan.md"`).
     pub id: String,
     /// Display title (filename stem).
     pub title: String,
+    /// Relative parent subdirectory (e.g. `Some("work/2026")`), or `None` at the root.
+    pub rel_dir: Option<String>,
     pub path: PathBuf,
     pub body: String,
     pub tags: Vec<String>,
@@ -29,13 +32,26 @@ pub struct Note {
 }
 
 impl Note {
-    fn from_parts(path: PathBuf, body: String, modified: SystemTime) -> Option<Self> {
-        let id = path.file_name()?.to_string_lossy().into_owned();
+    fn from_parts(root: &Path, path: PathBuf, body: String, modified: SystemTime) -> Option<Self> {
+        let rel = path.strip_prefix(root).unwrap_or(&path);
+        let id = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/");
+        let rel_dir = rel.parent().and_then(|p| {
+            let s = p
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
+            (!s.is_empty()).then_some(s)
+        });
         let title = path.file_stem()?.to_string_lossy().into_owned();
         let tags = extract_tags(&body);
         let wiki_links = extract_wiki_links(&body);
         let snippet = snippet(&body, &title);
-        Some(Self { id, title, path, body, tags, wiki_links, snippet, modified })
+        Some(Self { id, title, rel_dir, path, body, tags, wiki_links, snippet, modified })
     }
 
     pub fn word_count(&self) -> usize {
@@ -158,20 +174,15 @@ See also [[Welcome to nvRune]] and [[Keyboard Shortcuts]].\n\n\
         }
     }
 
-    /// Rescan the notes directory for external edits, additions, or deletions.
+    /// Rescan the notes directory recursively for external edits, additions, or deletions.
     /// Returns `true` if the in-memory list changed.
     pub fn reload_from_disk(&mut self) -> bool {
-        let Ok(entries) = fs::read_dir(&self.root) else {
+        if !self.root.is_dir() {
             return false;
-        };
+        }
 
         let mut on_disk: Vec<PathBuf> = Vec::new();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if is_note_file(&path) {
-                on_disk.push(path);
-            }
-        }
+        collect_note_files(&self.root, &mut on_disk);
 
         let mut existing: HashMap<PathBuf, Note> =
             self.notes.drain(..).map(|n| (n.path.clone(), n)).collect();
@@ -187,7 +198,7 @@ See also [[Welcome to nvRune]] and [[Keyboard Shortcuts]].\n\n\
             if let Some(old) = existing.remove(&path) {
                 if old.body != body {
                     changed = true;
-                    if let Some(updated) = Note::from_parts(path.clone(), body, modified) {
+                    if let Some(updated) = Note::from_parts(&self.root, path.clone(), body, modified) {
                         self.recent_hashes.insert(path, hash);
                         next.push(updated);
                     }
@@ -196,7 +207,7 @@ See also [[Welcome to nvRune]] and [[Keyboard Shortcuts]].\n\n\
                 }
             } else {
                 changed = true;
-                if let Some(note) = Note::from_parts(path.clone(), body, modified) {
+                if let Some(note) = Note::from_parts(&self.root, path.clone(), body, modified) {
                     self.recent_hashes.insert(path, hash);
                     next.push(note);
                 }
@@ -263,14 +274,18 @@ See also [[Welcome to nvRune]] and [[Keyboard Shortcuts]].\n\n\
 
             for term in &terms {
                 let in_title = fold.contains(&note.title, term);
+                let in_dir = note.rel_dir.as_deref().is_some_and(|d| fold.contains(d, term));
                 let in_tags = note.tags.iter().any(|t| fold.contains(t, term));
                 let in_body = fold.contains(&note.body, term);
-                if !(in_title || in_tags || in_body) {
+                if !(in_title || in_dir || in_tags || in_body) {
                     all_matched = false;
                     break;
                 }
                 if in_title {
                     score += 80;
+                }
+                if in_dir {
+                    score += 50;
                 }
                 if in_tags {
                     score += 40;
@@ -320,7 +335,7 @@ See also [[Welcome to nvRune]] and [[Keyboard Shortcuts]].\n\n\
         let modified = SystemTime::now();
         self.recent_hashes.insert(path.clone(), hash_str(&body));
 
-        let note = Note::from_parts(path, body, modified)
+        let note = Note::from_parts(&self.root, path, body, modified)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid note path"))?;
         self.notes.insert(0, note);
         Ok(0)
@@ -349,24 +364,29 @@ See also [[Welcome to nvRune]] and [[Keyboard Shortcuts]].\n\n\
         if clean.is_empty() {
             return Ok(false);
         }
-        if let Some(other) = self.find_by_title(&clean) {
-            if other != idx {
-                return Ok(false);
-            }
-        }
-        let Some(note) = self.notes.get_mut(idx) else {
+        let Some(note) = self.notes.get(idx) else {
             return Ok(false);
         };
         if note.title == clean {
             return Ok(false);
         }
-        let ext = note.path.extension().and_then(|e| e.to_str()).unwrap_or("md");
+        let parent = note.path.parent().unwrap_or(&self.root).to_path_buf();
+        let ext = note.path.extension().and_then(|e| e.to_str()).unwrap_or("md").to_owned();
         let new_filename = format!("{clean}.{ext}");
-        let new_path = self.root.join(&new_filename);
+        let new_path = parent.join(&new_filename);
+        if new_path.exists() {
+            return Ok(false);
+        }
+        let note = &mut self.notes[idx];
         fs::rename(&note.path, &new_path)?;
         self.recent_hashes.remove(&note.path);
         self.recent_hashes.insert(new_path.clone(), hash_str(&note.body));
-        note.id = new_filename;
+        let rel = new_path.strip_prefix(&self.root).unwrap_or(&new_path);
+        note.id = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/");
         note.title = clean;
         note.path = new_path;
         note.modified = SystemTime::now();
@@ -397,6 +417,41 @@ See also [[Welcome to nvRune]] and [[Keyboard Shortcuts]].\n\n\
         list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         list
     }
+}
+
+fn collect_note_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else { continue };
+        let path = entry.path();
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
+            if !is_ignored_dir(&path) {
+                collect_note_files(&path, out);
+            }
+        } else if ft.is_file() && is_note_file(&path) {
+            out.push(path);
+        }
+    }
+}
+
+fn is_ignored_dir(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return true;
+    };
+    name.starts_with('.') || IGNORED_DIRS.iter().any(|&ignored| ignored == name)
+}
+
+fn path_has_ignored_component(root: &Path, path: &Path) -> bool {
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    rel.components().any(|c| {
+        let s = c.as_os_str().to_string_lossy();
+        s.starts_with('.') || IGNORED_DIRS.iter().any(|&ignored| ignored == s)
+    })
 }
 
 pub fn is_note_file(path: &Path) -> bool {
@@ -437,13 +492,14 @@ fn hash_str(s: &str) -> u64 {
     h
 }
 
-/// Start a macOS FSEvents filesystem watcher on `dir`, pushing notifications to `tx`
+/// Start a recursive macOS FSEvents filesystem watcher on `dir`, pushing notifications to `tx`
 /// and waking the Rune UI loop via `waker`.
 pub fn start_watcher(
     dir: &Path,
     tx: mpsc::Sender<()>,
     waker: std::sync::Arc<dyn Fn() + Send + Sync>,
 ) -> Option<RecommendedWatcher> {
+    let root = dir.to_path_buf();
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
         let Ok(ev) = res else { return };
         if matches!(ev.kind, EventKind::Access(_)) {
@@ -451,9 +507,10 @@ pub fn start_watcher(
         }
         let relevant = ev.paths.is_empty()
             || ev.paths.iter().any(|p| {
-                p.extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|ext| SUPPORTED_EXTS.iter().any(|s| s.eq_ignore_ascii_case(ext)))
+                !path_has_ignored_component(&root, p)
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|ext| SUPPORTED_EXTS.iter().any(|s| s.eq_ignore_ascii_case(ext)))
             });
         if relevant {
             let _ = tx.send(());
@@ -461,7 +518,7 @@ pub fn start_watcher(
         }
     })
     .ok()?;
-    watcher.watch(dir, RecursiveMode::NonRecursive).ok()?;
+    watcher.watch(dir, RecursiveMode::Recursive).ok()?;
     Some(watcher)
 }
 
@@ -518,5 +575,39 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = i1;
+    }
+
+    #[test]
+    fn traverses_subdirectories_skips_hidden_and_preserves_nested_rename() {
+        let dir = temp_dir("nested");
+        fs::create_dir_all(dir.join("work/2026")).unwrap();
+        fs::create_dir_all(dir.join("personal")).unwrap();
+        fs::create_dir_all(dir.join(".git")).unwrap();
+        fs::create_dir_all(dir.join(".obsidian")).unwrap();
+
+        fs::write(dir.join("work/2026/README.md"), "# Work Roadmap\nQ4 goals #work").unwrap();
+        fs::write(dir.join("personal/README.md"), "# Personal\nReading list #books").unwrap();
+        fs::write(dir.join(".git/COMMIT_EDITMSG.md"), "ignored").unwrap();
+        fs::write(dir.join(".obsidian/notes.md"), "ignored").unwrap();
+
+        let mut store = NoteStore::open_existing(dir.clone());
+        assert_eq!(store.notes.len(), 2);
+
+        // Both README.md files have distinct relative IDs and rel_dir
+        let work_idx = store.find_by_id("work/2026/README.md").expect("work README");
+        assert_eq!(store.notes[work_idx].rel_dir.as_deref(), Some("work/2026"));
+        let personal_idx = store.find_by_id("personal/README.md").expect("personal README");
+        assert_eq!(store.notes[personal_idx].rel_dir.as_deref(), Some("personal"));
+
+        // Searching by subfolder path finds the nested note
+        let hits = store.search("work/2026", None);
+        assert_eq!(hits, vec![work_idx]);
+
+        // Renaming keeps the file in its own subdirectory
+        assert!(store.rename_note(work_idx, "Roadmap").unwrap());
+        assert!(dir.join("work/2026/Roadmap.md").exists());
+        assert!(store.find_by_id("work/2026/Roadmap.md").is_some());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
